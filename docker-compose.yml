@@ -1,0 +1,34 @@
+# Merge queue service for a local git repository.
+#
+# Default setup: a demo repository is created in the `repo-data` volume by the
+# one-shot `seed` service, so `docker compose up --build` works out of the box.
+# To manage a real repository instead, bind-mount it over /repo in the
+# merge-queue service (and delete the seed service), e.g.:
+#
+#     volumes:
+#       - /path/to/your/repo:/repo
+#
+services:
+  seed:
+    build: .
+    entrypoint: ["sh", "/app/scripts/seed-repo.sh"]
+    volumes:
+      - repo-data:/repo
+
+  merge-queue:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      REPO_PATH: /repo          # path of the git repository inside the container
+      MAIN_BRANCH: main         # branch the queue advances
+      # STATE_PATH: /repo/.git/merge-queue-state.json  # default: auto; "" disables
+      STARTUP_WAIT_SECONDS: "60" # how long to wait for the repo/branch to appear
+    volumes:
+      - repo-data:/repo
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+volumes:
+  repo-data:
