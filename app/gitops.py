@@ -105,14 +105,38 @@ async def commit_tree(repo: str, tree: str, parents: list[str], message: str, da
 
 
 async def update_ref(repo: str, ref: str, new: str, old: str | None = None) -> bool:
-    """Update a ref, optionally compare-and-swapping against the expected old value."""
+    """Update a ref, optionally compare-and-swapping against the expected old
+    value. Returns whether the swap landed (False means the CAS lost a race)."""
     args = ["update-ref", ref, new] + ([old] if old else [])
     code, _, _ = await _run(repo, *args)
     return code == 0
 
 
+async def publish_ref(repo: str, ref: str, sha: str) -> None:
+    """Create or force-update a ref so it points exactly at `sha`.
+
+    A locked ref (``<ref>.lock``) or any other update-ref failure raises
+    instead of being swallowed, and the resulting ref is read back to prove
+    the SHA advertised to CI is the SHA the ref actually resolves to.
+    """
+    code, _, err = await _run(repo, "update-ref", ref, sha)
+    if code != 0:
+        raise GitError(("update-ref", ref, sha), code, err)
+    code, out, verr = await _run(repo, "rev-parse", "--verify", ref)
+    actual = out.strip()
+    if code != 0 or actual != sha:
+        raise GitError(
+            ("rev-parse", "--verify", ref),
+            code or 1,
+            verr.strip() or f"ref points at {actual}, expected {sha}",
+        )
+
+
 async def delete_ref(repo: str, ref: str) -> None:
-    await _run(repo, "update-ref", "-d", ref)
+    """Delete a ref, raising on failure (e.g. a lingering ``<ref>.lock``)."""
+    code, _, err = await _run(repo, "update-ref", "-d", ref)
+    if code != 0:
+        raise GitError(("update-ref", "-d", ref), code, err)
 
 
 async def list_refs(repo: str, prefix: str) -> list[str]:

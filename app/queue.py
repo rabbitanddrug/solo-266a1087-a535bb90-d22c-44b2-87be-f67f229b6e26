@@ -14,6 +14,8 @@ release a rebuilt candidate.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
 import json
 import os
 import time
@@ -58,6 +60,14 @@ class MergeConflict(QueueError):
         super().__init__(
             f"merging {sha[:12]} onto {base[:12]} conflicts in: {', '.join(files)}"
         )
+
+
+class OperationFailed(QueueError):
+    """A mutation could not be completed atomically. Every visible effect
+    (refs, queue order, history, state file) has been rolled back to the
+    pre-operation snapshot, so the client may retry once the fault clears."""
+
+    status_code = 500
 
 
 @dataclass
@@ -166,7 +176,106 @@ class MergeQueue:
                 },
                 fh,
             )
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, self.state_path)
+
+    # ------------------------------------------------------------------ #
+    # atomic transactions
+    # ------------------------------------------------------------------ #
+    #
+    # Every mutation runs inside _transaction(). A snapshot taken up front
+    # covers the in-memory queue/history and every ref the service owns
+    # (the merge-queue refs plus the main branch). Any fault afterwards —
+    # a locked git ref, a ref whose SHA does not match the published
+    # candidate, or a state-file write failure — restores that exact
+    # snapshot, so a failed API call never leaves partial effects behind.
+
+    async def _snapshot_refs(self) -> dict[str, str]:
+        refs = {
+            ref: await gitops.git(self.repo, "rev-parse", "--verify", ref)
+            for ref in await gitops.list_refs(self.repo, "refs/merge-queue/")
+        }
+        refs[self.main_ref] = await self.main_sha()
+        return refs
+
+    async def _restore_refs(self, snapshot: dict[str, str]) -> None:
+        """Put refs back exactly as the snapshot records them. Values that
+        already match (including a ref that stayed locked all along) are
+        skipped, so the rollback cannot be blocked by the same lock that
+        aborted the operation."""
+        current = {
+            ref: await gitops.git(self.repo, "rev-parse", "--verify", ref)
+            for ref in await gitops.list_refs(self.repo, "refs/merge-queue/")
+        }
+        try:
+            current[self.main_ref] = await self.main_sha()
+        except gitops.GitError:
+            pass
+        for ref, want in snapshot.items():
+            if current.get(ref) == want:
+                continue
+            await gitops.publish_ref(self.repo, ref, want)
+        for ref in current:
+            if ref not in snapshot:
+                await gitops.delete_ref(self.repo, ref)
+
+    @contextlib.asynccontextmanager
+    async def _transaction(self):
+        items_backup = copy.deepcopy(self.items)
+        history_backup = copy.deepcopy(list(self.history))
+        next_id_backup = self._next_id
+        refs_backup = await self._snapshot_refs()
+        try:
+            yield
+        except QueueError:
+            # Expected client-side rejections (4xx) happen before any
+            # mutation; nothing to roll back. Re-raise as-is.
+            raise
+        except Exception as exc:
+            self.items = items_backup
+            self.history = deque(history_backup, maxlen=self.history.maxlen)
+            self._next_id = next_id_backup
+            try:
+                await self._restore_refs(refs_backup)
+            except Exception as restore_exc:  # rollback must not mask the cause
+                raise OperationFailed(
+                    f"operation failed and rollback could not fully restore refs: "
+                    f"{exc}; rollback error: {restore_exc}"
+                ) from exc
+            raise OperationFailed(
+                f"operation rolled back after failure: {exc}"
+            ) from exc
+        # Happy path: prove every candidate ref resolves to exactly the SHA
+        # the API hands out to CI before the commit is allowed to stand.
+        try:
+            for item in self.items:
+                if item.candidate is None:
+                    continue
+                actual = await gitops.git(
+                    self.repo, "rev-parse", "--verify", item.ref
+                )
+                if actual != item.candidate:
+                    raise OperationFailed(
+                        f"candidate ref {item.ref} resolves to {actual}, "
+                        f"expected {item.candidate}; operation rolled back"
+                    )
+        except Exception as exc:
+            self.items = items_backup
+            self.history = deque(history_backup, maxlen=self.history.maxlen)
+            self._next_id = next_id_backup
+            try:
+                await self._restore_refs(refs_backup)
+            except Exception as restore_exc:  # rollback must not mask the cause
+                raise OperationFailed(
+                    f"operation failed and rollback could not fully restore refs: "
+                    f"{exc}; rollback error: {restore_exc}"
+                ) from exc
+            if isinstance(exc, OperationFailed):
+                raise
+            raise OperationFailed(
+                f"operation rolled back after failure: {exc}"
+            ) from exc
 
     # ------------------------------------------------------------------ #
     # candidate construction
@@ -186,7 +295,7 @@ class MergeQueue:
             item.submitted_at,
         )
         item.base = base
-        await gitops.update_ref(self.repo, item.ref, item.candidate)
+        await gitops.publish_ref(self.repo, item.ref, item.candidate)
         return []
 
     async def _rebuild_from(self, start: int) -> tuple[list[Item], list[Item]]:
@@ -239,7 +348,14 @@ class MergeQueue:
             if head.base != main:
                 break  # main moved underneath us; wait for a rebuild
             if not await gitops.update_ref(self.repo, self.main_ref, head.candidate, main):
-                break  # lost a compare-and-swap race with an external push
+                # The compare-and-swap lost a race or the ref is locked.
+                # Failing loudly lets the transaction roll everything back;
+                # the operator can retry instead of getting a silent no-op.
+                raise gitops.GitError(
+                    ("update-ref", self.main_ref, head.candidate, main),
+                    1,
+                    "main branch ref could not be advanced (locked or moved)",
+                )
             self.items.pop(0)
             head.status = MERGED
             self.history.append(head)
@@ -253,95 +369,99 @@ class MergeQueue:
 
     async def submit(self, rev: str) -> Item:
         async with self.lock:
-            sha = await gitops.resolve_commit(self.repo, rev)
-            if sha is None:
-                raise UnknownCommit(f"unknown commit: {rev}")
-            if any(i.sha == sha for i in self.items):
-                raise DuplicateSubmission(f"commit {sha[:12]} is already queued")
-            base = self.items[-1].candidate if self.items else await self.main_sha()
-            if await gitops.is_ancestor(self.repo, sha, base):
-                raise AlreadyContained(
-                    f"commit {sha[:12]} is already contained in main or the queue"
-                )
-            item = Item(id=self._next_id, sha=sha, candidate=None, base=None)
-            conflicts = await self._try_build(item, base)
-            if conflicts:
-                raise MergeConflict(sha, base, conflicts)
-            self._next_id += 1
-            self.items.append(item)
-            await self._persist()
+            async with self._transaction():
+                sha = await gitops.resolve_commit(self.repo, rev)
+                if sha is None:
+                    raise UnknownCommit(f"unknown commit: {rev}")
+                if any(i.sha == sha for i in self.items):
+                    raise DuplicateSubmission(f"commit {sha[:12]} is already queued")
+                base = self.items[-1].candidate if self.items else await self.main_sha()
+                if await gitops.is_ancestor(self.repo, sha, base):
+                    raise AlreadyContained(
+                        f"commit {sha[:12]} is already contained in main or the queue"
+                    )
+                item = Item(id=self._next_id, sha=sha, candidate=None, base=None)
+                conflicts = await self._try_build(item, base)
+                if conflicts:
+                    raise MergeConflict(sha, base, conflicts)
+                self._next_id += 1
+                self.items.append(item)
+                await self._persist()
             return item
 
     async def report(
         self, item_id: int, candidate: str, success: bool, detail: str | None = None
     ) -> dict:
         async with self.lock:
-            item = next((i for i in self.items if i.id == item_id), None)
-            if item is None:
-                past = next((h for h in self.history if h.id == item_id), None)
-                reason = f"item {item_id} is not active"
-                if past is not None:
-                    reason += f" (already {past.status})"
-                return {"applied": False, "item_id": item_id, "reason": reason}
-            if item.candidate != candidate:
-                # Late/duplicate report for a superseded candidate: ignore.
-                return {
-                    "applied": False,
-                    "item_id": item_id,
-                    "reason": "stale candidate",
-                    "current_candidate": item.candidate,
-                }
-            if success:
-                item.status = PASSED
-                promoted = await self._promote()
+            async with self._transaction():
+                item = next((i for i in self.items if i.id == item_id), None)
+                if item is None:
+                    past = next((h for h in self.history if h.id == item_id), None)
+                    reason = f"item {item_id} is not active"
+                    if past is not None:
+                        reason += f" (already {past.status})"
+                    return {"applied": False, "item_id": item_id, "reason": reason}
+                if item.candidate != candidate:
+                    # Late/duplicate report for a superseded candidate: ignore.
+                    return {
+                        "applied": False,
+                        "item_id": item_id,
+                        "reason": "stale candidate",
+                        "current_candidate": item.candidate,
+                    }
+                if success:
+                    item.status = PASSED
+                    promoted = await self._promote()
+                    await self._persist()
+                    return {
+                        "applied": True,
+                        "item_id": item_id,
+                        "action": "passed",
+                        "promoted": [i.id for i in promoted],
+                        "main": await self.main_sha(),
+                    }
+                idx = self.items.index(item)
+                await self._remove(item, FAILED, detail or "CI reported failure")
+                rebuilt, conflicted = await self._rebuild_from(idx)
                 await self._persist()
                 return {
                     "applied": True,
                     "item_id": item_id,
-                    "action": "passed",
-                    "promoted": [i.id for i in promoted],
+                    "action": "removed",
+                    "removed": item.id,
+                    "rebuilt": [self._brief(i) for i in rebuilt],
+                    "conflicted": [self._brief(i) for i in conflicted],
                     "main": await self.main_sha(),
                 }
-            idx = self.items.index(item)
-            await self._remove(item, FAILED, detail or "CI reported failure")
-            rebuilt, conflicted = await self._rebuild_from(idx)
-            await self._persist()
-            return {
-                "applied": True,
-                "item_id": item_id,
-                "action": "removed",
-                "removed": item.id,
-                "rebuilt": [self._brief(i) for i in rebuilt],
-                "conflicted": [self._brief(i) for i in conflicted],
-                "main": await self.main_sha(),
-            }
 
     async def cancel(self, item_id: int) -> dict | None:
         async with self.lock:
-            item = next((i for i in self.items if i.id == item_id), None)
-            if item is None:
-                return None
-            idx = self.items.index(item)
-            await self._remove(item, CANCELLED, "cancelled by user")
-            rebuilt, conflicted = await self._rebuild_from(idx)
-            await self._persist()
-            return {
-                "removed": item.id,
-                "rebuilt": [self._brief(i) for i in rebuilt],
-                "conflicted": [self._brief(i) for i in conflicted],
-            }
+            async with self._transaction():
+                item = next((i for i in self.items if i.id == item_id), None)
+                if item is None:
+                    return None
+                idx = self.items.index(item)
+                await self._remove(item, CANCELLED, "cancelled by user")
+                rebuilt, conflicted = await self._rebuild_from(idx)
+                await self._persist()
+                return {
+                    "removed": item.id,
+                    "rebuilt": [self._brief(i) for i in rebuilt],
+                    "conflicted": [self._brief(i) for i in conflicted],
+                }
 
     async def rebuild_all(self) -> dict:
         """Rebase the whole queue onto the current main (e.g. after main was
         moved by an external push)."""
         async with self.lock:
-            rebuilt, conflicted = await self._rebuild_from(0)
-            await self._persist()
-            return {
-                "rebuilt": [self._brief(i) for i in rebuilt],
-                "conflicted": [self._brief(i) for i in conflicted],
-                "main": await self.main_sha(),
-            }
+            async with self._transaction():
+                rebuilt, conflicted = await self._rebuild_from(0)
+                await self._persist()
+                return {
+                    "rebuilt": [self._brief(i) for i in rebuilt],
+                    "conflicted": [self._brief(i) for i in conflicted],
+                    "main": await self.main_sha(),
+                }
 
     # ------------------------------------------------------------------ #
     # views

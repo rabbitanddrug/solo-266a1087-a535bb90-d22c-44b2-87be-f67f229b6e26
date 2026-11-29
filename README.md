@@ -41,7 +41,7 @@ services:
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest                              # 14 个端到端测试
+python -m pytest                              # 端到端测试（含取消操作的故障回滚与重启恢复）
 REPO_PATH=/path/to/repo MAIN_BRANCH=main \
   uvicorn app.main:app --reload --port 8000
 ```
@@ -54,7 +54,7 @@ REPO_PATH=/path/to/repo MAIN_BRANCH=main \
 | `GET` | `/ci/jobs` | CI 轮询：所有待测项及其候选 SHA（顺序无关，均可送测） |
 | `POST` | `/ci/report` | CI 按两者回报：`{"item_id", "candidate", "success", "detail?"}`。`applied:false` 表示未知项或过期候选（迟到回报），可安全重试 |
 | `GET` | `/queue` | 当前主分支、队列项（含位置/状态/代数）与最近历史 |
-| `DELETE` | `/queue/{id}` | 取消队列项，后续候选自动重建 |
+| `DELETE` | `/queue/{id}` | 取消队列项，后续候选自动重建。引用被锁或状态文件写失败时返回 `500` 且**全量回滚**（队列、引用、历史不变），故障解除后可安全重试 |
 | `POST` | `/admin/rebuild` | 主分支被外部推送移动后，把整个队列重建到当前主分支上 |
 | `GET` | `/healthz` | 健康检查 |
 
@@ -91,10 +91,20 @@ curl -X POST localhost:8000/ci/report -H 'content-type: application/json' \
 - **并发**：所有状态变更都在单个 `asyncio.Lock` 内串行执行；git 调用走
   `asyncio` 子进程，不阻塞事件循环。主分支推进用 `git update-ref <new> <old>`
   做 compare-and-swap，与外部推送竞争时安全失败。
+- **故障原子性（事务回滚）**：每个变更操作（入队/回报/取消/重建）开始前都会对
+  内存队列、出队历史和服务拥有的全部 git 引用（`refs/merge-queue/*` 与主分支）
+  做快照。操作过程中任何一步失败——引用被锁住（残留 `<ref>.lock`）、引用更新后
+  读回的 SHA 与发布给 CI 的候选不一致、或队列状态文件写入失败——都会把引用和
+  内存状态精确恢复到快照，并返回 `500`。因此失败的请求不会留下半完成状态：
+  候选引用、队列顺序、已有 CI 结果和出队历史保持原样，值班员可直接重试。
+  每个成功操作返回前还会逐一 `rev-parse` 校验候选引用，确保 CI 查到的候选 SHA
+  与引用实际指向完全一致。
 - **确定性候选**：候选提交的作者/提交时间固定为入队时刻，message 只含队列项 id
   与源 SHA——队列未变时重启服务会重建出**相同**的候选 SHA，CI 在途测试不会白费。
-- **持久化**：活跃队列（id、SHA、代数、入队时间）写入 `STATE_PATH`，重启后重建
-  候选；所有项回到 `queued`，通过记录绝不跨越重建生效。
+- **持久化**：活跃队列（id、SHA、代数、入队时间）原子写入 `STATE_PATH`
+  （临时文件 + `fsync` + `rename`），重启后重建候选；所有项回到 `queued`，
+  通过记录绝不跨越重建生效。未持久化的失败操作在重启后自然消失，恢复出来的
+  始终是最近一次成功操作留下的队列及顺序。
 - **主分支被外部移动**：晋升条件（队首基线 == 当前 main）会自动阻止不合规的推进；
   调用 `POST /admin/rebuild` 重新对齐，冲突项按规则移出。
 

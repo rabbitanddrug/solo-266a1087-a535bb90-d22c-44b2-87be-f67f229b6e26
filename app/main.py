@@ -5,6 +5,7 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 
 from .models import ReportRequest, SubmitRequest
 from .queue import MergeConflict, MergeQueue, QueueError
@@ -43,6 +44,28 @@ def create_app(
     app = FastAPI(title="git-merge-queue", version="1.0.0", lifespan=lifespan)
     app.state.mq = mq
 
+    @app.exception_handler(QueueError)
+    async def queue_error_handler(request, exc: QueueError):
+        # The state machine guarantees these failures are atomic: either the
+        # request had no effect (4xx) or every effect was rolled back (5xx).
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": str(exc)},
+        )
+
+    @app.exception_handler(MergeConflict)
+    async def merge_conflict_handler(request, exc: MergeConflict):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": {
+                    "error": "merge_conflict",
+                    "conflicts": exc.files,
+                    "message": str(exc),
+                }
+            },
+        )
+
     @app.get("/healthz")
     async def healthz():
         return {"ok": True}
@@ -66,15 +89,7 @@ def create_app(
     @app.post("/queue", status_code=201)
     async def submit(req: SubmitRequest):
         """Enqueue a commit SHA from a developer branch."""
-        try:
-            item = await mq.submit(req.sha)
-        except MergeConflict as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"error": "merge_conflict", "conflicts": exc.files, "message": str(exc)},
-            )
-        except QueueError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc))
+        item = await mq.submit(req.sha)
         return mq._view(item, position=len(mq.items))
 
     @app.get("/queue")
